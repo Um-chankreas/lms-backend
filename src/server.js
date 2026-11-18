@@ -63,6 +63,7 @@ app.use('/api/quizzes', require('./routes/quizzes.routes'));
 app.use('/api/assignments', require('./routes/assignments.routes'));
 app.use('/api/live-classes', require('./routes/liveClass.routes'));
 app.use('/api/class-schedules', require('./routes/classSchedule.routes'));
+app.use('/api/events', require('./routes/events.routes'));
 app.use('/api/permissions', require('./routes/permissions.routes'));
 app.use('/api/dashboard', require('./routes/dashboard.routes'));
 app.use('/api/leaderboard', require('./routes/leaderboard.routes'));
@@ -81,6 +82,7 @@ app.use('/api/app-version', require('./routes/appVersion.routes'));
 app.use('/api/bacii', require('./routes/bacii.routes'));
 app.use('/api/stories', require('./routes/stories.routes'));
 app.use('/api/skip-tests', require('./routes/skipTests.routes'));
+app.use('/api/practice', require('./routes/practice.routes'));
 app.use('/api/telegram', require('./routes/telegram.routes'));
 
 // The "Join class" button in a Telegram reminder. Telegram buttons only open http(s)

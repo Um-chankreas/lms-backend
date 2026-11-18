@@ -29,6 +29,7 @@ const { hasCourseSubscription } = require('../utils/access');
  *   "live-class:subscribe"    { liveClassId }
  *       ack: { ok, role, state: { status, stage, participants, hand? } }
  *   "live-class:unsubscribe"  { liveClassId }
+ *   "chat:send"               { liveClassId, text }   ack: { ok, error? }
  *
  * Server -> client:
  *   "participants:changed" { liveClassId, participants:[...] }            -> lc:<id>
@@ -38,12 +39,30 @@ const { hasCourseSubscription } = require('../utils/access');
  *   "hand:update"          { liveClassId, status }                        -> lc:<id>:u:<userId>  ('none'|'raised'|'speaking')
  *   "speaker:mute"         { liveClassId, user_id }                       -> lc:<id>:u:<userId>  (teacher asked you to mute; not strict)
  *   "class:status"         { liveClassId, status }                       -> lc:<id>
+ *   "chat:message"         { liveClassId, message }                      -> lc:<id>
+ *
+ * Chat is ephemeral: the last CHAT_KEEP messages per class live in memory (so a
+ * late joiner / reconnect sees recent context, returned as state.chat in the
+ * subscribe ack) and are dropped when the class completes.
+ * message: { id, user_id, name, avatar_url, role: 'teacher'|'student', text, created_at }
  *
  * participants[] items:            { user_id, agora_uid, name, avatar_url, role, joined_at, speaking, hand_raised }
  * speakers[] / raised_hands[] items: { user_id, agora_uid, name, avatar_url }
  */
 
 let io = null;
+
+const CHAT_KEEP = 100;
+const CHAT_MAX_LEN = 500;
+const CHAT_MIN_GAP_MS = 400;
+const chatHistory = new Map(); // liveClassId -> message[]
+
+function pushChat(liveClassId, message) {
+  const list = chatHistory.get(liveClassId) || [];
+  list.push(message);
+  if (list.length > CHAT_KEEP) list.splice(0, list.length - CHAT_KEEP);
+  chatHistory.set(liveClassId, list);
+}
 
 const roomAll = (id) => `lc:${id}`;
 const roomUser = (id, userId) => `lc:${id}:u:${userId}`;
@@ -222,8 +241,19 @@ function initLiveClassRealtime(httpServer) {
         const state = {
           status: liveClass.status,
           stage: await getStage(liveClassId),
-          participants: await getParticipants(liveClassId)
+          participants: await getParticipants(liveClassId),
+          chat: chatHistory.get(liveClassId) || []
         };
+
+        // Cache the sender identity once so chat:send needs no DB round-trip.
+        if (!socket.data.profile) {
+          const { data: me } = await supabase
+            .from('users')
+            .select('name, avatar_url')
+            .eq('id', socket.user.userId)
+            .maybeSingle();
+          socket.data.profile = { name: me?.name || 'Student', avatar_url: me?.avatar_url || null };
+        }
 
         if (access.role === 'teacher') {
           ack?.({ ok: true, role: 'teacher', state });
@@ -233,6 +263,37 @@ function initLiveClassRealtime(httpServer) {
           await ensureOpenParticipant(liveClass, socket.user.userId);
           ack?.({ ok: true, role: 'student', state });
         }
+      } catch (err) {
+        ack?.({ ok: false, error: err.message });
+      }
+    });
+
+    socket.on('chat:send', ({ liveClassId, text } = {}, ack) => {
+      try {
+        if (!liveClassId || !socket.data.liveClassIds.has(liveClassId)) {
+          return ack?.({ ok: false, error: 'not in class' });
+        }
+        const body = typeof text === 'string' ? text.trim().slice(0, CHAT_MAX_LEN) : '';
+        if (!body) return ack?.({ ok: false, error: 'empty' });
+
+        const now = Date.now();
+        if (now - (socket.data.lastChatAt || 0) < CHAT_MIN_GAP_MS) {
+          return ack?.({ ok: false, error: 'slow_down' });
+        }
+        socket.data.lastChatAt = now;
+
+        const message = {
+          id: uuidv4(),
+          user_id: socket.user.userId,
+          name: socket.data.profile?.name || 'Student',
+          avatar_url: socket.data.profile?.avatar_url || null,
+          role: socket.user.role === 'student' ? 'student' : 'teacher',
+          text: body,
+          created_at: new Date(now).toISOString()
+        };
+        pushChat(liveClassId, message);
+        io.to(roomAll(liveClassId)).emit('chat:message', { liveClassId, message });
+        ack?.({ ok: true, message });
       } catch (err) {
         ack?.({ ok: false, error: err.message });
       }
@@ -384,6 +445,7 @@ function emitForceMute(liveClassId, userId) {
 }
 
 function emitClassStatus(liveClassId, status) {
+  if (status === 'completed') chatHistory.delete(liveClassId);
   if (!io) return;
   io.to(roomAll(liveClassId)).emit('class:status', { liveClassId, status });
 }

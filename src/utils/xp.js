@@ -52,36 +52,58 @@ function xpForQuizScore(score) {
 }
 
 // ── Levels ────────────────────────────────────────────────────────────
-// Accelerating curve: level 2 needs 80 XP, and each subsequent level needs
-// 40 more than the last (level 3 at 200, level 4 at 360, …). Kept in sync
-// with the mobile client's lib/gamification.ts so the number never disagrees.
+// Class map v4 curve: going from level L to L+1 costs 60 + 20 * (L - 1) XP
+// (level 2 at 60, level 3 at 140, ...), so reaching level n takes
+// 10 * (n - 1) * (n + 4) XP in total. Levels 1..50. Levels never go down: XP
+// only ever grows, and this curve gives every XP total a level at least as
+// high as the old curve (80 + 40 per level) did.
+// Kept in sync with the mobile client's lib/gamification.ts.
+const MAX_LEVEL = 50;
+
 function totalXpForLevel(level) {
-  let total = 0;
-  for (let i = 1; i < level; i += 1) total += 80 + (i - 1) * 40;
-  return total;
+  const n = Math.max(1, Math.floor(level));
+  return 10 * (n - 1) * (n + 4);
 }
 
-const LEVEL_TITLES = [
-  'New Scholar', 'Curious Learner', 'Focused Student',
-  'Top Performer', 'BACII Challenger', 'Romduol Champion',
+// Flower stages: [first level, key, English, Khmer].
+const LEVEL_STAGES = [
+  [1, 'seed', 'Seed', 'គ្រាប់ពូជ'],
+  [5, 'sprout', 'Sprout', 'ពន្លក'],
+  [10, 'young_plant', 'Young plant', 'កូនឈើ'],
+  [20, 'bud', 'Bud', 'ផ្កាក្រពុំ'],
+  [30, 'bloom', 'Bloom', 'ផ្ការីក'],
+  [40, 'golden', 'Golden Romduol', 'រំដួលមាស'],
 ];
+
+function stageForLevel(level) {
+  let idx = 0;
+  LEVEL_STAGES.forEach(([from], i) => { if (level >= from) idx = i; });
+  const [from, key, title, title_kh] = LEVEL_STAGES[idx];
+  const next = LEVEL_STAGES[idx + 1];
+  return { index: idx, key, title, title_kh, first_level: from, next_stage_level: next ? next[0] : null };
+}
 
 function levelInfo(xp) {
   const total = Math.max(0, xp || 0);
   let level = 1;
-  while (total >= totalXpForLevel(level + 1)) level += 1;
+  while (level < MAX_LEVEL && total >= totalXpForLevel(level + 1)) level += 1;
 
   const base = totalXpForLevel(level);
-  const next = totalXpForLevel(level + 1);
+  const next = level >= MAX_LEVEL ? base + 1 : totalXpForLevel(level + 1);
   const span = Math.max(next - base, 1);
-  const intoLevel = total - base;
+  const intoLevel = level >= MAX_LEVEL ? span : total - base;
+  const stage = stageForLevel(level);
 
   return {
     level,
-    title: LEVEL_TITLES[Math.min(level - 1, LEVEL_TITLES.length - 1)],
+    // `title` is the flower stage name (it used to be one of six rank titles).
+    title: stage.title,
+    stage: stage.key,
+    stage_index: stage.index,
+    stage_title_kh: stage.title_kh,
     xp_into_level: intoLevel,
     xp_for_next_level: span,
-    xp_to_next_level: Math.max(span - intoLevel, 0),
+    xp_to_next_level: level >= MAX_LEVEL ? 0 : Math.max(span - intoLevel, 0),
     xp_total_for_level: base,
     xp_total_for_next_level: next,
     progress: Math.min(Math.max(intoLevel / span, 0), 1),
@@ -100,20 +122,31 @@ function levelInfo(xp) {
  * @param {string?} courseId   course the XP came from, or null for
  *                             course-agnostic XP (daily practice)
  */
-async function awardXp(studentId, amount, reason = 'other', courseId = null) {
-  if (!amount) return;
+async function awardXp(studentId, amount, reason = 'other', courseId = null, extra = {}) {
+  if (!amount) return false;
 
-  const { error: ledgerError } = await supabase
-    .from('xp_events')
-    .insert({
-      id: uuidv4(),
-      student_id: studentId,
-      amount,
-      reason,
-      course_id: courseId || null,
-      created_at: new Date()
-    });
-  if (ledgerError) console.warn('xp_events insert failed:', ledgerError.message);
+  // `extra` carries the v4 ledger columns (sql/076): { refId, baseXp, multiplier }.
+  // With a refId the (student, source, ref) pair is unique, so a replay inserts
+  // nothing and returns false — the caller must not count it twice.
+  const row = {
+    id: uuidv4(),
+    student_id: studentId,
+    amount,
+    reason,
+    course_id: courseId || null,
+    created_at: new Date()
+  };
+  if (extra && (extra.refId != null || extra.baseXp != null || extra.multiplier != null)) {
+    row.source = reason;
+    if (extra.refId != null) row.ref_id = String(extra.refId);
+    if (extra.baseXp != null) row.base_xp = extra.baseXp;
+    if (extra.multiplier != null) row.multiplier = extra.multiplier;
+  }
+  const { error: ledgerError } = await supabase.from('xp_events').insert(row);
+  if (ledgerError) {
+    if (ledgerError.code === '23505') return false; // already awarded
+    console.warn('xp_events insert failed:', ledgerError.message);
+  }
 
   const { data: user } = await supabase
     .from('users')
@@ -130,6 +163,7 @@ async function awardXp(studentId, amount, reason = 'other', courseId = null) {
 
   // Gold rides along with the XP event that earned it (see utils/gold.js).
   await awardGold(studentId, GOLD_BY_REASON[reason] || 0, reason, courseId);
+  return true;
 }
 
 /**
@@ -183,6 +217,6 @@ async function getXpBreakdown(studentId) {
 }
 
 module.exports = {
-  awardXp, XP_VALUES, xpForQuizScore, levelInfo, totalXpForLevel, getXpBreakdown,
+  awardXp, XP_VALUES, xpForQuizScore, levelInfo, totalXpForLevel, stageForLevel, LEVEL_STAGES, MAX_LEVEL, getXpBreakdown,
   DAILY_CHALLENGE_XP_BY_DIFFICULTY,
 };

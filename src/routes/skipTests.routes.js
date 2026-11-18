@@ -309,6 +309,10 @@ async function applySkip({ attempt, courseId, score, studentId }) {
     if (lessonQuiz) await markQuizPassed(studentId, lessonQuiz.id, score);
   }
 
+  // Mirror the pass onto the class map (unit_progress): skipped units become Familiar + jumped.
+  await require('./practice.routes').helpers.markUnitsJumped(studentId, attempt.unit_ids, { scope: attempt.scope, lessonId: attempt.lesson_id })
+    .catch(e => console.warn('markUnitsJumped failed:', e.message));
+
   await awardGold(studentId, attempt.scope === 'chapter' ? GOLD_CHAPTER : GOLD_UNITS, 'test_out', courseId);
   await grantBadge(studentId, 'first_skip');
   await recordActivity(studentId).catch(() => { });
