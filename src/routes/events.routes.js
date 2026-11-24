@@ -7,6 +7,7 @@ const { authenticateToken, optionalAuth, hasRole } = require('../middleware/auth
 const { normalizePhone, isValidPhone } = require('../utils/phone');
 const { createNotifications } = require('../utils/notifications');
 const tg = require('../utils/telegram');
+const multer = require('multer');
 
 // Events: bootcamps / trainings / workshops made of sessions, with optional QR
 // sign-up (sql/070_events.sql). Staff manage them; anyone with the QR code can
@@ -61,6 +62,55 @@ const staffEvent = (e) => ({
   reg_enabled: e.reg_enabled, reg_open: e.reg_open, reg_code: e.reg_code, capacity: e.capacity || 0,
   reg_deadline: e.reg_deadline, reg_approval: e.reg_approval, owner_id: e.owner_id, created_at: e.created_at,
 });
+
+
+// ── Training materials (videos + PDFs per group) ────────────────────────────
+const MATERIAL_BUCKET = 'course-materials';   // public bucket the server already uploads to
+const MAX_PDF_BYTES = 25 * 1024 * 1024;
+// Videos and thumbnails go straight from the browser to storage on a signed URL (not through this server).
+const UPLOAD_TYPES = {
+  video: { exts: ['mp4', 'mov', 'm4v', 'webm'], mime: /^video\//, max: 4 * 1024 * 1024 * 1024 },
+  thumb: { exts: ['jpg', 'jpeg', 'png', 'webp'], mime: /^image\//, max: 5 * 1024 * 1024 },
+};
+const pdfUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_PDF_BYTES, files: 1 } });
+const publicMaterial = (m) => ({ id: m.id, group: m.group_name || null, kind: m.kind, title: m.title, url: m.url, size: m.file_size || null, thumb: m.thumb_url || null, teacher: m.teacher || null, duration_min: m.duration_min || null, subject: m.subject || null, duration_sec: m.duration_sec || (m.duration_min ? m.duration_min * 60 : null), class_date: m.class_date || null, class_start: m.class_start ? hhmm(m.class_start) : null, class_end: m.class_end ? hhmm(m.class_end) : null });
+const staffMaterial = (m) => ({ ...publicMaterial(m), uploaded: !!m.file_path, position: m.position, created_at: m.created_at });
+const cleanDuration = (v) => { if (v === '' || v == null) return null; const n = Number(v); return Number.isInteger(n) && n > 0 && n < 1000 ? n : false; };
+// Duration + a thumbnail frame for an uploaded video, read straight from its public URL with ffmpeg (no input needed from staff).
+async function probeVideo(url, eventId) {
+  const out = { duration_min: null, duration_sec: null, thumb_path: null, thumb_url: null };
+  let ffmpegPath;
+  try { ffmpegPath = require('ffmpeg-static'); } catch { return out; }
+  if (!ffmpegPath) return out;
+  const { execFile } = require('child_process');
+  const run = (args) => new Promise((resolve) => execFile(ffmpegPath, args, { timeout: 90000, maxBuffer: 16 * 1024 * 1024, encoding: 'buffer' }, (err, stdout, stderr) => resolve({ err, stdout, stderr: String(stderr || '') })));
+  try {
+    const info = await run(['-hide_banner', '-i', url]);   // exits non-zero without an output; the Duration line is all we need
+    const m = info.stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+    if (m) { const sec = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]); out.duration_sec = Math.max(1, Math.round(sec)); out.duration_min = Math.max(1, Math.round(sec / 60)); }
+    const at = m && Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) > 6 ? '3' : '0';
+    const frame = await run(['-hide_banner', '-loglevel', 'error', '-ss', at, '-i', url, '-frames:v', '1', '-vf', 'scale=640:-2', '-q:v', '4', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1']);
+    if (!frame.err && frame.stdout && frame.stdout.length > 1000) {
+      const path = `event-materials/${eventId}/${crypto.randomUUID()}.jpg`;
+      const { error } = await supabase.storage.from(MATERIAL_BUCKET).upload(path, frame.stdout, { contentType: 'image/jpeg', upsert: false });
+      if (!error) { out.thumb_path = path; out.thumb_url = supabase.storage.from(MATERIAL_BUCKET).getPublicUrl(path).data.publicUrl; }
+    }
+  } catch (e) { console.warn('Event video probe failed:', e.message); }
+  return out;
+}
+// The class a material belongs to: { class_date, class_start, class_end } or {} / { error }. Empty date clears it.
+function classTime(b) {
+  if (b.class_date === undefined && b.class_start === undefined && b.class_end === undefined) return {};
+  if (!b.class_date) return { fields: { class_date: null, class_start: null, class_end: null } };
+  const d = cleanDate(b.class_date);
+  if (!d) return { error: 'Class date is not a valid date' };
+  const st = b.class_start ? String(b.class_start).slice(0, 5) : null, en = b.class_end ? String(b.class_end).slice(0, 5) : null;
+  if ((st && !TIME_RE.test(st)) || (en && !TIME_RE.test(en))) return { error: 'Class time must look like 18:00' };
+  if (st && en && st >= en) return { error: 'The class must end after it starts' };
+  return { fields: { class_date: d, class_start: st, class_end: en } };
+}
+const sortMaterials = (rows) => [...(rows || [])].sort((a, b) => (a.position - b.position) || String(a.created_at).localeCompare(String(b.created_at)));
+const runUpload = (req, res) => new Promise((resolve) => pdfUpload.single('file')(req, res, (err) => resolve(err || null)));
 
 // ── Public: the sign-up page behind the QR code ─────────────────────────────
 
@@ -224,6 +274,37 @@ router.get('/my', authenticateToken, async (req, res) => {
   } catch (error) {
     console.error('My events error:', error);
     res.status(500).json({ success: false, error: 'Failed to load your events' });
+  }
+});
+
+/** GET /api/events/featured -> { event: { code, title, start_date, end_date } | null } — the running tournament (RST), so the app needn't hard-code its code. */
+router.get('/featured', publicReadLimiter, async (req, res) => {
+  try {
+    const { data } = await supabase.from('events').select('reg_code, title, start_date, end_date').eq('reg_enabled', true).eq('audience', 'students').gte('end_date', todayPP()).or('title.ilike.%tournament%,title.ilike.%(RST)%').order('start_date', { ascending: true }).limit(1);
+    const e = data && data[0];
+    res.json({ success: true, data: { event: e ? { code: e.reg_code, title: e.title, start_date: e.start_date, end_date: e.end_date } : null } });
+  } catch (error) {
+    console.error('Featured event error:', error);
+    res.status(500).json({ success: false, error: 'Failed to load the event' });
+  }
+});
+
+/** GET /api/events/my/:code/materials -> { groups: [{ name, videos, pdfs }], materials } — the training videos/PDFs of an event, for anyone (guests included). */
+router.get('/my/:code/materials', publicReadLimiter, async (req, res) => {   // open to everyone with the event code, guests included
+  try {
+    const event = await loadPublicEvent(req.params.code);
+    if (!event) return res.status(404).json({ success: false, error: 'Event not found' });
+    const { data } = await supabase.from('event_materials').select('*').eq('event_id', event.id);
+    const materials = sortMaterials(data).map(publicMaterial);
+    const names = event.groups || [];
+    const groups = names.map(name => {
+      const mine = materials.filter(m => m.group === name || !m.group);
+      return { name, videos: mine.filter(m => m.kind === 'video').length, pdfs: mine.filter(m => m.kind === 'pdf').length };
+    });
+    res.json({ success: true, data: { event: { title: event.title, title_km: event.title_km || '' }, groups, materials } });
+  } catch (error) {
+    console.error('Event materials (app) error:', error);
+    res.status(500).json({ success: false, error: 'Failed to load the training' });
   }
 });
 
@@ -417,6 +498,189 @@ router.delete('/:id', async (req, res) => {
 });
 
 const minutes = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+
+/** GET /api/events/:id/materials -> { materials } */
+router.get('/:id/materials', async (req, res) => {
+  try {
+    const event = await ownedEvent(req, res);
+    if (!event) return;
+    const { data, error } = await supabase.from('event_materials').select('*').eq('event_id', event.id);
+    if (error) throw error;
+    res.json({ success: true, data: { materials: sortMaterials(data).map(staffMaterial) } });
+  } catch (error) {
+    console.error('Event materials list error:', error);
+    res.status(500).json({ success: false, error: 'Failed to load the materials' });
+  }
+});
+
+/** Group name a material is for: one of the event's groups, or empty = every group. Returns { group } or { error }. */
+function materialGroup(event, raw) {
+  const g = str(raw, 60);
+  if (!g) return { group: null };
+  if (!(event.groups || []).includes(g)) return { error: 'Choose one of the event groups' };
+  return { group: g };
+}
+
+/** POST /api/events/:id/materials/upload-url { kind: 'video'|'thumb', filename, content_type } -> { path, signed_url, public_url }
+ * The browser PUTs the file to signed_url, then calls POST /materials with { file_path, thumb_path }. */
+router.post('/:id/materials/upload-url', async (req, res) => {
+  try {
+    const event = await ownedEvent(req, res);
+    if (!event) return;
+    const b = req.body || {};
+    const spec = UPLOAD_TYPES[b.kind];
+    if (!spec) return res.status(400).json({ success: false, error: 'Unknown upload type' });
+    const ext = String(b.filename || '').split('.').pop().toLowerCase();
+    if (!spec.exts.includes(ext) || !spec.mime.test(String(b.content_type || ''))) return res.status(400).json({ success: false, error: `Use a ${spec.exts.join(', ').toUpperCase()} file` });
+    const path = `event-materials/${event.id}/${crypto.randomUUID()}.${ext}`;
+    const { data, error } = await supabase.storage.from(MATERIAL_BUCKET).createSignedUploadUrl(path);
+    if (error) throw error;
+    res.json({ success: true, data: { path, signed_url: data.signedUrl, public_url: supabase.storage.from(MATERIAL_BUCKET).getPublicUrl(path).data.publicUrl } });
+  } catch (error) {
+    console.error('Event material upload-url error:', error);
+    res.status(500).json({ success: false, error: 'Could not start the upload' });
+  }
+});
+
+/**
+ * POST /api/events/:id/materials — add a training video or PDF.
+ * multipart/form-data or JSON: { kind: 'video'|'pdf', title, group?, url? } + `file` (a PDF) for an uploaded PDF.
+ * A video is a link (YouTube, Google Drive, Zoom recording…). A PDF is either an uploaded file or a link.
+ */
+router.post('/:id/materials', async (req, res) => {
+  try {
+    const event = await ownedEvent(req, res);
+    if (!event) return;
+    const upErr = await runUpload(req, res);
+    if (upErr) return res.status(400).json({ success: false, error: upErr.code === 'LIMIT_FILE_SIZE' ? `The PDF is larger than ${MAX_PDF_BYTES / 1024 / 1024} MB` : 'Upload failed' });
+    const b = req.body || {};
+    const kind = b.kind === 'pdf' ? 'pdf' : b.kind === 'video' ? 'video' : null;
+    if (!kind) return res.status(400).json({ success: false, error: 'Choose video or PDF' });
+    const title = str(b.title, 160);
+    if (!title) return res.status(400).json({ success: false, error: 'Give it a title' });
+    const g = materialGroup(event, b.group);
+    if (g.error) return res.status(400).json({ success: false, error: g.error });
+
+    const ct = classTime(b);
+    if (ct.error) return res.status(400).json({ success: false, error: ct.error });
+    const subject = str(b.subject, 60) || null;
+    const teacher = str(b.teacher, 80) || null;
+    const duration = cleanDuration(b.duration_min);
+    if (duration === false) return res.status(400).json({ success: false, error: 'Length must be a number of minutes' });
+    let url = null, filePath = null, size = null, thumbUrl = null, thumbPath = null;
+    const own = `event-materials/${event.id}/`;
+    const ownPath = (p, exts) => typeof p === 'string' && p.startsWith(own) && !p.includes('..') && exts.includes(p.split('.').pop().toLowerCase());
+    if (b.thumb_path) {
+      if (!ownPath(b.thumb_path, UPLOAD_TYPES.thumb.exts)) return res.status(400).json({ success: false, error: 'Bad thumbnail' });
+      thumbPath = b.thumb_path;
+      thumbUrl = supabase.storage.from(MATERIAL_BUCKET).getPublicUrl(thumbPath).data.publicUrl;
+    }
+    if (b.file_path) {
+      if (kind !== 'video' || !ownPath(b.file_path, UPLOAD_TYPES.video.exts)) return res.status(400).json({ success: false, error: 'Bad video upload' });
+      filePath = b.file_path;
+      url = supabase.storage.from(MATERIAL_BUCKET).getPublicUrl(filePath).data.publicUrl;
+      size = Number.isFinite(Number(b.file_size)) ? Math.min(Math.round(Number(b.file_size)), 2147483647) : null;
+    } else if (req.file) {
+      if (kind !== 'pdf') return res.status(400).json({ success: false, error: 'Only PDFs can be uploaded. Paste a link for a video.' });
+      if (req.file.buffer.subarray(0, 4).toString() !== '%PDF') return res.status(400).json({ success: false, error: 'That file is not a PDF' });
+      filePath = `event-materials/${event.id}/${crypto.randomUUID()}.pdf`;
+      const { error: upError } = await supabase.storage.from(MATERIAL_BUCKET).upload(filePath, req.file.buffer, { contentType: 'application/pdf', upsert: false });
+      if (upError) throw upError;
+      url = supabase.storage.from(MATERIAL_BUCKET).getPublicUrl(filePath).data.publicUrl;
+      size = req.file.size;
+    } else {
+      url = cleanUrl(b.url);
+      if (!url) return res.status(400).json({ success: false, error: kind === 'pdf' ? 'Upload a PDF or paste a link' : 'Paste the video link' });
+    }
+    // An uploaded video: work out its length and (if no thumbnail was given) a thumbnail from the video itself.
+    let autoDuration = null, autoSec = null;
+    if (filePath && kind === 'video') {
+      const probe = await probeVideo(url, event.id);
+      autoDuration = probe.duration_min; autoSec = probe.duration_sec;
+      if (!thumbPath && probe.thumb_path) { thumbPath = probe.thumb_path; thumbUrl = probe.thumb_url; }
+    }
+    const { count } = await supabase.from('event_materials').select('id', { count: 'exact', head: true }).eq('event_id', event.id);
+    const { data, error } = await supabase.from('event_materials').insert({ event_id: event.id, group_name: g.group, kind, title, url, file_path: filePath, file_size: size, thumb_url: thumbUrl, thumb_path: thumbPath, teacher, subject, duration_min: duration || autoDuration, duration_sec: duration ? duration * 60 : autoSec, ...(ct.fields || {}), position: count || 0 }).select('*').single();
+    if (error) { await supabase.storage.from(MATERIAL_BUCKET).remove([filePath, thumbPath].filter(Boolean)).catch(() => { }); throw error; }
+    res.status(201).json({ success: true, data: { material: staffMaterial(data) } });
+  } catch (error) {
+    console.error('Event material add error:', error);
+    res.status(500).json({ success: false, error: 'Failed to add the material' });
+  }
+});
+
+/** PUT /api/events/:id/materials/:mid — change { title, group, url (links only), position }. */
+router.put('/:id/materials/:mid', async (req, res) => {
+  try {
+    const event = await ownedEvent(req, res);
+    if (!event) return;
+    if (!UUID_REGEX.test(req.params.mid)) return res.status(404).json({ success: false, error: 'Material not found' });
+    const { data: cur } = await supabase.from('event_materials').select('*').eq('id', req.params.mid).eq('event_id', event.id).maybeSingle();
+    if (!cur) return res.status(404).json({ success: false, error: 'Material not found' });
+    const b = req.body || {}, f = {};
+    const ct = classTime(b);
+    if (ct.error) return res.status(400).json({ success: false, error: ct.error });
+    Object.assign(f, ct.fields || {});
+    if (b.subject !== undefined) f.subject = str(b.subject, 60) || null;
+    if (b.teacher !== undefined) f.teacher = str(b.teacher, 80) || null;
+    // Only a changed length counts (the edit form sends the old one back untouched, which must not round the exact seconds).
+    if (b.duration_min !== undefined && (Number(b.duration_min) || 0) !== (cur.duration_min || 0)) { const d = cleanDuration(b.duration_min); if (d === false) return res.status(400).json({ success: false, error: 'Length must be a number of minutes' }); f.duration_min = d; f.duration_sec = d ? d * 60 : null; }
+    let oldThumb = null;
+    if (b.thumb_path !== undefined) {
+      if (b.thumb_path) {
+        const own = `event-materials/${event.id}/`;
+        if (typeof b.thumb_path !== 'string' || !b.thumb_path.startsWith(own) || b.thumb_path.includes('..') || !UPLOAD_TYPES.thumb.exts.includes(b.thumb_path.split('.').pop().toLowerCase())) return res.status(400).json({ success: false, error: 'Bad thumbnail' });
+        f.thumb_path = b.thumb_path; f.thumb_url = supabase.storage.from(MATERIAL_BUCKET).getPublicUrl(b.thumb_path).data.publicUrl;
+      } else { f.thumb_path = null; f.thumb_url = null; }
+      oldThumb = cur.thumb_path;
+    }
+    if (b.title !== undefined) { f.title = str(b.title, 160); if (!f.title) return res.status(400).json({ success: false, error: 'Give it a title' }); }
+    if (b.group !== undefined) { const g = materialGroup(event, b.group); if (g.error) return res.status(400).json({ success: false, error: g.error }); f.group_name = g.group; }
+    if (b.url !== undefined && !cur.file_path) { const u = cleanUrl(b.url); if (!u) return res.status(400).json({ success: false, error: 'Paste a valid link' }); f.url = u; }
+    if (b.position !== undefined && Number.isInteger(Number(b.position))) f.position = Number(b.position);
+    let oldFile = null;
+    if (b.file_path) {
+      const own = `event-materials/${event.id}/`;
+      if (cur.kind !== 'video' || typeof b.file_path !== 'string' || !b.file_path.startsWith(own) || b.file_path.includes('..') || !UPLOAD_TYPES.video.exts.includes(b.file_path.split('.').pop().toLowerCase())) return res.status(400).json({ success: false, error: 'Bad video upload' });
+      f.file_path = b.file_path;
+      f.url = supabase.storage.from(MATERIAL_BUCKET).getPublicUrl(b.file_path).data.publicUrl;
+      f.file_size = Number.isFinite(Number(b.file_size)) ? Math.min(Math.round(Number(b.file_size)), 2147483647) : null;
+      oldFile = cur.file_path;
+      const probe = await probeVideo(f.url, event.id);
+      f.duration_min = probe.duration_min; f.duration_sec = probe.duration_sec;
+      if (b.thumb_path === undefined && probe.thumb_path) { f.thumb_path = probe.thumb_path; f.thumb_url = probe.thumb_url; oldThumb = cur.thumb_path; }
+    }
+    if (!Object.keys(f).length) return res.json({ success: true, data: { material: staffMaterial(cur) } });
+    const { data, error } = await supabase.from('event_materials').update(f).eq('id', cur.id).select('*').single();
+    if (error) throw error;
+    const stale = [oldThumb && oldThumb !== f.thumb_path ? oldThumb : null, oldFile].filter(Boolean);
+    if (stale.length) await supabase.storage.from(MATERIAL_BUCKET).remove(stale).catch(() => { });
+    res.json({ success: true, data: { material: staffMaterial(data) } });
+  } catch (error) {
+    console.error('Event material update error:', error);
+    res.status(500).json({ success: false, error: 'Failed to update the material' });
+  }
+});
+
+/** DELETE /api/events/:id/materials/:mid — also removes an uploaded PDF from storage. */
+router.delete('/:id/materials/:mid', async (req, res) => {
+  try {
+    const event = await ownedEvent(req, res);
+    if (!event) return;
+    if (!UUID_REGEX.test(req.params.mid)) return res.status(404).json({ success: false, error: 'Material not found' });
+    const { data: cur } = await supabase.from('event_materials').select('id, file_path, thumb_path').eq('id', req.params.mid).eq('event_id', event.id).maybeSingle();
+    if (!cur) return res.status(404).json({ success: false, error: 'Material not found' });
+    const { error } = await supabase.from('event_materials').delete().eq('id', cur.id);
+    if (error) throw error;
+    const gone = [cur.file_path, cur.thumb_path].filter(Boolean);
+    if (gone.length) await supabase.storage.from(MATERIAL_BUCKET).remove(gone).catch(() => { });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Event material delete error:', error);
+    res.status(500).json({ success: false, error: 'Failed to delete the material' });
+  }
+});
+
 
 /**
  * POST /api/events/:id/sessions
