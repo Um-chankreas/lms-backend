@@ -1616,8 +1616,10 @@ router.post('/message-students', async (req, res) => {
     const active = await fetchAllIn(allowed, chunk => supabase.from('users').select('id').in('id', chunk).eq('role', 'student').eq('is_active', true));
     const targets = active.map(u => u.id);
 
-    const reachable = await tg.reachableStudents(targets);
-    const delivered = new Set(await tg.sendToStudents(reachable, () => ({ text: `📢 ${tg.escapeHtml(message)}` })));
+    // channel 'app' = a reminder in the app only (push + notification list), never Telegram.
+    const appOnly = req.body?.channel === 'app';
+    const reachable = appOnly ? [] : await tg.reachableStudents(targets);
+    const delivered = new Set(appOnly ? [] : await tg.sendToStudents(reachable, () => ({ text: `📢 ${tg.escapeHtml(message)}` })));
     // Everyone Telegram did not reach (not linked, blocked, or a failed send) gets an app notification.
     const fallback = targets.filter(id => !delivered.has(id));
     const appCount = await createNotifications(fallback.map(id => ({

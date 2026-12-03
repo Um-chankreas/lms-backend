@@ -1,7 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const supabase = require('../config/supabase');
-const { authenticateToken, isAdmin } = require('../middleware/auth');
+const { authenticateToken } = require('../middleware/auth');
+const { requireStaffFeature } = require('../utils/permissions');
 const { MINUTES_MULTIPLIER, DAY_MS, getUsage, getAdjustment, ymd } = require('../utils/agoraUsage');
 const { listAccounts, getActiveKey } = require('../utils/agoraAccounts');
 
@@ -13,7 +14,7 @@ const { listAccounts, getActiveKey } = require('../utils/agoraAccounts');
  * curve, and which classes used the minutes. It can differ slightly from the
  * console, which remains the source of truth for billing.
  */
-router.get('/', authenticateToken, isAdmin, async (req, res) => {
+router.get('/', authenticateToken, requireStaffFeature('agora_usage'), async (req, res) => {
   try {
     const now = new Date();
     const m = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(String(req.query.month || ''));

@@ -2,10 +2,11 @@ const express = require('express');
 const router = express.Router();
 const supabase = require('../config/supabase');
 const { authenticateToken, hasRole } = require('../middleware/auth');
+const { requireStaffFeature } = require('../utils/permissions');
 const { buildDevicesView, devicesOfStudent, invalidateOverviewCache } = require('../utils/deviceOverview');
 const { invalidateSettings } = require('../utils/appSettings');
 
-const adminOnly = [authenticateToken, hasRole('admin', 'super_admin')];
+const adminOnly = [authenticateToken, requireStaffFeature('devices')];   // the Devices page: 'devices' switch on the Permissions page
 const platformOf = q => (['android', 'ios'].includes(String(q || '').toLowerCase()) ? String(q).toLowerCase() : 'all');
 
 const clip = (v, max) => {

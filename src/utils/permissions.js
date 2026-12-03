@@ -5,7 +5,20 @@ const supabase = require('../config/supabase');
 // sql/043). Deliberately does NOT cover Student Management or Roles &
 // Permissions — those touch account creation/deletion and payments and stay
 // strictly role-gated in admin.routes.js, not something this system opens up.
-const FEATURES = ['dashboard', 'schedule', 'latex_to_text', 'trim_video', 'compress_video'];
+const FEATURES = ['dashboard', 'students', 'schedule', 'events', 'devices', 'agora_usage', 'stories', 'library', 'latex_to_text', 'trim_video', 'compress_video'];
+// Staff pages: a student account never gets these, whatever the matrix says (the Student column shows "—").
+const STAFF_ROLES = ['teacher', 'admin', 'super_admin'];
+
+// Used when role_permissions has no row for a role + feature (e.g. a new feature whose SQL
+// seed was not run yet), so adding a feature never hides a page that role already had.
+const ADMIN_ALL = Object.fromEntries(FEATURES.map((f) => [f, true]));
+const BUILT_IN_DEFAULTS = {
+  student: { dashboard: false, students: false, schedule: false, events: false, devices: false, agora_usage: false, stories: false, library: true, latex_to_text: false, trim_video: false, compress_video: false },
+  teacher: { dashboard: true, students: true, schedule: true, events: true, devices: false, agora_usage: false, stories: false, library: true, latex_to_text: false, trim_video: false, compress_video: false },
+  admin: ADMIN_ALL,
+  super_admin: ADMIN_ALL,
+};
+const builtIn = (role, feature) => !!BUILT_IN_DEFAULTS[role]?.[feature];
 const ROLES = ['student', 'teacher', 'admin', 'super_admin'];
 
 /** One role's feature defaults, e.g. { dashboard: true, schedule: true, ... }. */
@@ -14,14 +27,15 @@ async function roleDefaultsFor(role) {
     .from('role_permissions')
     .select('feature_key, allowed')
     .eq('role', role);
-  return Object.fromEntries((data || []).map(r => [r.feature_key, r.allowed]));
+  const rows = Object.fromEntries((data || []).map(r => [r.feature_key, r.allowed]));
+  return Object.fromEntries(FEATURES.map(f => [f, rows[f] !== undefined ? rows[f] : builtIn(role, f)]));
 }
 
 /** The full role x feature matrix — { [role]: { [feature]: allowed } }, every cell present. */
 async function getRoleDefaultsMatrix() {
   const { data } = await supabase.from('role_permissions').select('role, feature_key, allowed');
   const matrix = {};
-  ROLES.forEach(role => { matrix[role] = Object.fromEntries(FEATURES.map(f => [f, false])); });
+  ROLES.forEach(role => { matrix[role] = Object.fromEntries(FEATURES.map(f => [f, builtIn(role, f)])); });
   (data || []).forEach(row => {
     if (matrix[row.role] && FEATURES.includes(row.feature_key)) matrix[row.role][row.feature_key] = row.allowed;
   });
@@ -56,8 +70,19 @@ async function hasFeature(userId, role, featureKey) {
     supabase.from('feature_permissions').select('allowed').eq('user_id', userId).eq('feature_key', featureKey).maybeSingle(),
     supabase.from('role_permissions').select('allowed').eq('role', role).eq('feature_key', featureKey).maybeSingle()
   ]);
-  return override ? !!override.allowed : !!roleDefault?.allowed;
+  if (override) return !!override.allowed;
+  return roleDefault ? !!roleDefault.allowed : builtIn(role, featureKey);
 }
+
+/** Middleware: staff only (teacher/admin/super admin) AND the feature switched on for them. */
+const requireStaffFeature = (featureKey) => {
+  const feature = requireFeature(featureKey);
+  return (req, res, next) => {
+    const role = req.account?.role || req.user?.role;
+    if (!STAFF_ROLES.includes(role)) return res.status(403).json({ success: false, error: 'This page is for teachers and admins.' });
+    return feature(req, res, next);
+  };
+};
 
 /** Middleware: block the request unless the caller has this feature allowed. */
 const requireFeature = (featureKey) => async (req, res, next) => {
@@ -79,5 +104,6 @@ module.exports = {
   effectivePermissions,
   effectiveAllowedMap,
   hasFeature,
-  requireFeature
+  requireFeature,
+  requireStaffFeature
 };

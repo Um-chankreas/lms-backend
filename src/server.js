@@ -81,6 +81,7 @@ app.use('/api/blitz', require('./routes/blitz.routes'));
 app.use('/api/app-version', require('./routes/appVersion.routes'));
 app.use('/api/bacii', require('./routes/bacii.routes'));
 app.use('/api/stories', require('./routes/stories.routes'));
+app.use('/api/essays', require('./routes/essays.routes'));
 app.use('/api/skip-tests', require('./routes/skipTests.routes'));
 app.use('/api/practice', require('./routes/practice.routes'));
 app.use('/api/telegram', require('./routes/telegram.routes'));

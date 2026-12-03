@@ -478,4 +478,76 @@ router.get('/activity', authenticateToken, isStudent, async (req, res) => {
   }
 });
 
+/**
+ * GET /api/dashboard/week-activity
+ * The home screen's "My activity" card: the last 7 days (ending today, Cambodia time) with lessons finished, quizzes
+ * passed and XP per day, whether each day counts toward the streak, the totals, and the last lesson completed.
+ *   -> { days: [{ date, weekday, lessons, quizzes_passed, xp, active, today }], totals: { lessons, quizzes_passed, xp }, last_lesson }
+ */
+router.get('/week-activity', authenticateToken, isStudent, async (req, res) => {
+  try {
+    const studentId = req.user.userId;
+    const DAY = 86400000, TZ = 7 * 3600 * 1000;                       // Cambodia is UTC+7, no daylight saving
+    const dayKey = (ts) => new Date(new Date(ts).getTime() + TZ).toISOString().slice(0, 10);
+    const todayK = dayKey(Date.now());
+    const keys = Array.from({ length: 7 }, (_, i) => dayKey(Date.parse(todayK + 'T00:00:00Z') - (6 - i) * DAY));
+    const sinceIso = new Date(Date.parse(keys[0] + 'T00:00:00Z') - TZ).toISOString();   // 00:00 Cambodia of the first day
+
+    const [{ data: lessonRows }, { data: unitRows }, { data: quizRows }, { data: xpRows }, { data: challengeRows }, { data: lastRows }] = await Promise.all([
+      supabase.from('lesson_completions').select('lesson_id, completed_at').eq('student_id', studentId).gte('completed_at', sinceIso),
+      supabase.from('unit_completions').select('unit_id, completed_at').eq('student_id', studentId).gte('completed_at', sinceIso),
+      supabase.from('quiz_submissions').select('quiz_id, passed, submitted_at').eq('student_id', studentId).gte('submitted_at', sinceIso),
+      supabase.from('xp_events').select('amount, created_at').eq('student_id', studentId).gte('created_at', sinceIso),
+      supabase.from('daily_challenge_attempts').select('created_at').eq('student_id', studentId).gte('created_at', sinceIso),
+      supabase.from('lesson_completions').select('lesson_id, completed_at').eq('student_id', studentId).order('completed_at', { ascending: false }).limit(1),
+    ]);
+
+    const byDay = Object.fromEntries(keys.map(k => [k, { date: k, lessons: 0, quizzes_passed: 0, xp: 0, active: false, passedIds: new Set() }]));
+    const at = (k) => byDay[k];
+    (lessonRows || []).forEach(r => { const d = at(dayKey(r.completed_at)); if (d) { d.lessons += 1; d.active = true; } });
+    (unitRows || []).forEach(r => { const d = at(dayKey(r.completed_at)); if (d) d.active = true; });
+    (quizRows || []).forEach(r => {
+      const d = at(dayKey(r.submitted_at)); if (!d) return;
+      d.active = true;
+      if (r.passed) d.passedIds.add(r.quiz_id);
+    });
+    (xpRows || []).forEach(r => { const d = at(dayKey(r.created_at)); if (d) d.xp += r.amount || 0; });
+    (challengeRows || []).forEach(r => { const d = at(dayKey(r.created_at)); if (d) d.active = true; });
+
+    const days = keys.map(k => {
+      const d = byDay[k];
+      return {
+        date: k, weekday: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(k + 'T00:00:00Z').getUTCDay()],
+        lessons: d.lessons, quizzes_passed: d.passedIds.size, xp: d.xp, active: d.active, today: k === todayK,
+      };
+    });
+    const allPassed = new Set();
+    Object.values(byDay).forEach(d => d.passedIds.forEach(id => allPassed.add(id)));
+
+    let lastLesson = null;
+    const last = (lastRows || [])[0];
+    if (last) {
+      const { data: lesson } = await supabase.from('lessons').select('id, title, course_id').eq('id', last.lesson_id).maybeSingle();
+      let courseTitle = null;
+      if (lesson?.course_id) {
+        const { data: course } = await supabase.from('courses').select('title').eq('id', lesson.course_id).maybeSingle();
+        courseTitle = course?.title || null;
+      }
+      if (lesson) lastLesson = { lesson_id: lesson.id, title: lesson.title, course_title: courseTitle, completed_at: last.completed_at };
+    }
+
+    res.json({
+      success: true,
+      data: {
+        days,
+        totals: { lessons: days.reduce((n, d) => n + d.lessons, 0), quizzes_passed: allPassed.size, xp: days.reduce((n, d) => n + d.xp, 0) },
+        last_lesson: lastLesson,
+      },
+    });
+  } catch (error) {
+    console.error('Week activity error:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch activity: ' + error.message });
+  }
+});
+
 module.exports = router;

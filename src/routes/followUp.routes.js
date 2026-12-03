@@ -2,9 +2,11 @@ const express = require('express');
 const router = express.Router();
 const supabase = require('../config/supabase');
 const { authenticateToken } = require('../middleware/auth');
-const { fetchAllRows, fetchAllIn } = require('../utils/studentProgress');
+const { requireFeature } = require('../utils/permissions');
+const { fetchAllRows, fetchAllIn, courseProgress } = require('../utils/studentProgress');
+const { buildLiveReport } = require('../utils/liveReport');
 const cfg = require('../utils/followUpConfig');
-const { buildEntry, summarize, page } = require('../utils/followUpModel');
+const { buildEntry, matchesFilters, summarize, page, SORTS } = require('../utils/followUpModel');
 
 // The Students -> Follow-up page. Rules and numbers come from utils/followUpRules.js and the hourly
 // student_subject_metrics / student_onboarding tables (utils/followUpMetricsJob.js).
@@ -21,9 +23,9 @@ router.use(authenticateToken, (req, res, next) => {
   if (!['admin', 'super_admin', 'teacher'].includes(role)) return res.status(403).json({ success: false, error: 'This action requires admin or teacher privileges' });
   req.staffRole = role === 'super_admin' ? 'admin' : role;
   next();
-});
+}, requireFeature('students'));   // staff only, and the 'students' feature (Permissions page) must be on
 
-const cache = new Map();   // scope -> { at, entries, drops }
+const cache = new Map();   // scope -> { at, entries, courses, metricsAt }
 const TTL = 30 * 1000;
 const scopeKey = (req) => (req.staffRole === 'admin' ? 'admin' : `t:${req.user.userId}`);
 
@@ -38,7 +40,7 @@ async function loadEntries(req, fresh) {
   const courses = await fetchAllRows(() => cq);
   const titleBy = new Map(courses.map(c => [c.id, c.title]));
   const courseIds = courses.map(c => c.id);
-  const empty = { at: Date.now(), entries: [], courses: [], drops: [], metricsAt: null };
+  const empty = { at: Date.now(), entries: [], courses: [], metricsAt: null };
   if (!courseIds.length) return empty;
 
   const enrollments = await fetchAllIn(courseIds, ch => supabase.from('course_enrollments').select('id, course_id, student_id').in('course_id', ch).order('id', { ascending: true }));
@@ -46,15 +48,20 @@ async function loadEntries(req, fresh) {
     .select('id, name, phone, avatar_url, created_at').in('id', ch).eq('role', 'student').eq('is_active', true).eq('is_test', false).order('id', { ascending: true }));
   const ids = students.map(s => s.id);
   const since14 = new Date(Date.now() - cfg.windowDays * DAY).toISOString().slice(0, 10);
-  const since30 = new Date(Date.now() - 30 * DAY).toISOString();
+  // Activity is read further back than the 14-day rules window so "Last active" can show e.g. "40 days ago".
+  const sinceActive = new Date(Date.now() - cfg.lastActiveDays * DAY).toISOString().slice(0, 10);
 
-  const [metrics, onboarding, logs, activity, priv] = await Promise.all([
+  const [metrics, onboarding, logs, activity, priv, devices] = await Promise.all([
     fetchAllIn(ids, ch => supabase.from('student_subject_metrics').select('*').in('student_id', ch).order('student_id', { ascending: true })),
     fetchAllIn(ids, ch => supabase.from('student_onboarding').select('*').in('student_id', ch).order('student_id', { ascending: true })),
     fetchAllIn(ids, ch => supabase.from('student_followups').select('id, student_id, kind, case_code, reason, channel, text, author_name, created_at').in('student_id', ch).order('created_at', { ascending: false })),
-    fetchAllIn(ids, ch => supabase.from('activity_days').select('student_id, day').in('student_id', ch).gte('day', since14).order('student_id', { ascending: true }).order('day', { ascending: true })),
+    fetchAllIn(ids, ch => supabase.from('activity_days').select('student_id, day').in('student_id', ch).gte('day', sinceActive).order('student_id', { ascending: true }).order('day', { ascending: true })),
     fetchAllIn(ids, ch => supabase.from('student_private').select('user_id, telegram_chat_id, telegram_username, telegram_phone, telegram_visibility').in('user_id', ch).order('user_id', { ascending: true })).catch(() => []),
+    // Every app open bumps last_seen_at on the student's device, so this is "last time they used the app".
+    fetchAllIn(ids, ch => supabase.from('device_sessions').select('user_id, last_seen_at').in('user_id', ch).order('user_id', { ascending: true })).catch(() => []),
   ]);
+  const seenBy = new Map();
+  devices.forEach(d => { if (d.last_seen_at && (!seenBy.has(d.user_id) || d.last_seen_at > seenBy.get(d.user_id))) seenBy.set(d.user_id, d.last_seen_at); });
 
   const by = (rows, k) => { const m = new Map(); rows.forEach(r => { if (!m.has(r[k])) m.set(r[k], []); m.get(r[k]).push(r); }); return m; };
   const metricsBy = by(metrics, 'student_id');
@@ -70,17 +77,20 @@ async function loadEntries(req, fresh) {
     const enrolled = [...new Set((myCourses.get(s.id) || []).map(e => e.course_id))];
     const subjects = enrolled.map(cid => ({ course_id: cid, title: titleBy.get(cid) || '', m: mByCourse.get(cid) || {} }));
     const p = privBy.get(s.id) || {};
+    const days = actBy.get(s.id) || [];
     const e = buildEntry({
       student: { ...s, has_telegram: !!p.telegram_chat_id, can_open_telegram: ['teachers', 'friends'].includes(p.telegram_visibility) && !!(p.telegram_username || p.telegram_phone) },
-      subjects, onboarding: obBy.get(s.id) || null, logs: logBy.get(s.id) || [], activeDays: (actBy.get(s.id) || []).length,
+      subjects, onboarding: obBy.get(s.id) || null, logs: logBy.get(s.id) || [], activeDays: days.filter(d => String(d.day).slice(0, 10) >= since14).length,
     });
+    // Last active: the latest app open or activity day, whichever is newer.
+    const lastDay = days.length ? `${String(days[days.length - 1].day).slice(0, 10)}T00:00:00Z` : null;
+    e.registered_at = s.created_at || null;
+    e.last_active = [seenBy.get(s.id), lastDay].filter(Boolean).map(v => new Date(v).toISOString()).sort().pop() || null;
     return e;
   });
 
-  const drops = {};
-  logs.filter(l => l.reason && l.reason !== 'checked_in' && l.created_at >= since30).forEach(l => { drops[l.reason] = (drops[l.reason] || 0) + 1; });
   const metricsAt = metrics.reduce((m, r) => (!m || r.computed_at > m ? r.computed_at : m), null);
-  const out = { at: Date.now(), entries, courses: courses.map(c => ({ id: c.id, title: c.title })), drops: Object.entries(drops).map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count), metricsAt };
+  const out = { at: Date.now(), entries, courses: courses.map(c => ({ id: c.id, title: c.title })), metricsAt };
   cache.set(key, out);
   return out;
 }
@@ -89,53 +99,84 @@ const one = (v) => (Array.isArray(v) ? v[0] : v);
 const oneOf = (v, list) => (list.includes(one(v)) ? one(v) : undefined);
 
 /**
- * GET /api/follow-up?tab=needs|new|doing_well|followed|unreachable|all&page=1&sort=urgent|name|recent|newest
- *   &course_id=&case=4|1|2|3|0&attendance=&after=studied|not_studied|none&progress=&engagement=&q=
- * -> { students, total, page, pages, size, counts: { tabs, cases, new_summary }, drops, courses, metrics_at }
+ * GET /api/follow-up?page=1&course_id=&case=4|1|2|3&activity=active|idle|never&q=&sort=urgent|name|registered|last_active&dir=asc|desc&fresh=1
+ * Every student the viewer teaches. case = only those who need follow-up for that case.
+ * -> { students, total, page, pages, size, counts: { cases, activity }, courses, metrics_at }
  */
 router.get('/', async (req, res) => {
   try {
     const q = req.query;
     const model = await loadEntries(req, q.fresh === '1');
     const courseId = UUID.test(one(q.course_id) || '') ? one(q.course_id) : null;
-    // The tab and card counts follow the subject and search the viewer picked, but not the other filters.
-    const scope = model.entries.filter(e => (!courseId || e.subjects.some(s => s.course_id === courseId))
-      && (!q.q || e.name.toLowerCase().includes(String(one(q.q)).toLowerCase())));
-    const filters = {
-      subject: courseId || undefined, case: oneOf(q.case, ['0', '1', '2', '3', '4']),
-      attendance: oneOf(q.attendance, ['regular', 'sometimes', 'rarely', 'never']),
-      after: oneOf(q.after, ['studied', 'not_studied', 'none']),
-      progress: oneOf(q.progress, ['on_track', 'slow', 'no_progress']),
-      engagement: oneOf(q.engagement, ['high', 'medium', 'low', 'none']),
-      q: q.q ? String(one(q.q)).slice(0, 80) : undefined,
-    };
-    const p = page(model.entries, { tab: oneOf(q.tab, ['needs', 'new', 'doing_well', 'followed', 'unreachable', 'all']) || 'needs', filters, sort: oneOf(q.sort, ['urgent', 'name', 'recent', 'newest']) || 'urgent', pageNo: parseInt(one(q.page), 10) || 1 });
-    res.json({ success: true, data: { students: p.rows, total: p.total, page: p.page, pages: p.pages, size: p.size, counts: summarize(scope), drops: model.drops, courses: model.courses, metrics_at: model.metricsAt, config: { engagement: cfg.engagement, window_days: cfg.windowDays } } });
+    const search = q.q ? String(one(q.q)).slice(0, 80) : undefined;
+    // The counts follow the subject and search the viewer picked, but not the case or activity chip.
+    const scope = model.entries.filter(e => matchesFilters(e, { subject: courseId || undefined, q: search }));
+    const filters = { subject: courseId || undefined, case: oneOf(q.case, ['1', '2', '3', '4']), activity: oneOf(q.activity, ['active', 'idle', 'never']), q: search };
+    const p = page(model.entries, { filters, sort: oneOf(q.sort, Object.keys(SORTS)), dir: oneOf(q.dir, ['asc', 'desc']), pageNo: parseInt(one(q.page), 10) || 1 });
+    res.json({ success: true, data: { students: p.rows, total: p.total, page: p.page, pages: p.pages, size: p.size, counts: summarize(scope), courses: model.courses, metrics_at: model.metricsAt } });
   } catch (error) {
     console.error('Follow-up list error:', error);
     res.status(500).json({ success: false, error: 'Failed to load follow-up: ' + error.message });
   }
 });
 
-/** GET /api/follow-up/:studentId -> { student, history: [{ id, kind, case_code, reason, channel, text, author, at }] } */
-router.get('/:studentId', async (req, res) => {
+/**
+ * GET /api/follow-up/:studentId/activity?course_id=
+ * One student's detail for the side panel: which of the last 14 days they were active (and their streak),
+ * every live class they could join with joined/missed and minutes, and where they are in each subject's lessons.
+ * course_id = only that subject. Only students in the viewer's classes.
+ * -> { days: [{ day, active }], streak, active_days, subjects: [{ course_id, title, live: { joined, held, sessions }, lessons }] }
+ */
+router.get('/:studentId/activity', async (req, res) => {
   try {
     const { studentId } = req.params;
     if (!UUID.test(studentId)) return res.status(404).json({ success: false, error: 'Student not found' });
-    const model = await loadEntries(req, true);
-    const student = model.entries.find(e => e.student_id === studentId);
-    if (!student) return res.status(404).json({ success: false, error: 'Student not found' });
-    const { data } = await supabase.from('student_followups')
-      .select('id, kind, case_code, reason, channel, text, author_name, created_at').eq('student_id', studentId).order('created_at', { ascending: false }).limit(30);
-    let messages = [];
-    try {
-      const m = await supabase.from('follow_up_messages').select('id, template_key, case_code, status, error, scheduled_for, sent_at, replied_at, chosen_reason, created_at').eq('student_id', studentId).order('created_at', { ascending: false }).limit(15);
-      messages = m.data || [];
-    } catch { /* migration 073 not run yet */ }
-    res.json({ success: true, data: { student, messages, history: (data || []).map(h => ({ id: h.id, kind: h.kind, case_code: h.case_code, reason: h.reason, channel: h.channel, text: h.text, author: h.author_name, at: h.created_at })) } });
+    const model = await loadEntries(req, false);
+    const entry = model.entries.find(e => e.student_id === studentId);
+    if (!entry) return res.status(404).json({ success: false, error: 'Student not found' });
+    const only = UUID.test(one(req.query.course_id) || '') ? one(req.query.course_id) : null;
+    const courses = entry.subjects.filter(s => !only || s.course_id === only).map(s => ({ id: s.course_id, title: s.title }));
+    const courseIds = courses.map(c => c.id);
+
+    const now = Date.now();
+    const PP = 7 * 3600 * 1000;
+    const dayPP = (ms) => new Date(ms + PP).toISOString().slice(0, 10);
+    const windowFrom = new Date(now - cfg.windowDays * DAY).toISOString();
+    const since = new Date(now - 90 * DAY).toISOString().slice(0, 10);
+
+    const [enrollments, classes, schedules, activity, progress] = await Promise.all([
+      courseIds.length ? supabase.from('course_enrollments').select('id, course_id, student_id, enrolled_at').eq('student_id', studentId).in('course_id', courseIds).then(r => r.data || []) : [],
+      courseIds.length ? fetchAllIn(courseIds, ch => supabase.from('live_classes').select('id, course_id, status, started_at, ended_at').in('course_id', ch).gte('started_at', windowFrom).order('id', { ascending: true })) : [],
+      courseIds.length ? fetchAllIn(courseIds, ch => supabase.from('class_schedules').select('id, course_id, days_of_week, start_time, end_time').eq('is_active', true).in('course_id', ch).order('id', { ascending: true })) : [],
+      supabase.from('activity_days').select('day').eq('student_id', studentId).gte('day', since).order('day', { ascending: true }).then(r => r.data || []),
+      courseProgress({ courseIds, studentIds: [studentId] }),
+    ]);
+    const participants = classes.length
+      ? await fetchAllIn(classes.map(c => c.id), ch => supabase.from('live_class_participants').select('id, live_class_id, user_id, joined_at, left_at').eq('role', 'student').eq('user_id', studentId).in('live_class_id', ch).order('id', { ascending: true }))
+      : [];
+    const report = buildLiveReport({ courses, enrollments, students: [{ id: studentId, name: entry.name }], classes, participants, schedules, now, withLog: true });
+    const log = (report.students[0] && report.students[0].session_log) || [];
+
+    // Last 14 days (Cambodia calendar), oldest first, and the run of active days up to today (or yesterday).
+    const activeSet = new Set(activity.map(a => String(a.day).slice(0, 10)));
+    const days = [];
+    for (let i = cfg.windowDays - 1; i >= 0; i -= 1) { const d = dayPP(now - i * DAY); days.push({ day: d, active: activeSet.has(d) }); }
+    let streak = 0;
+    for (let i = activeSet.has(dayPP(now)) ? 0 : 1; activeSet.has(dayPP(now - i * DAY)); i += 1) streak += 1;
+
+    const subjects = courses.map(c => {
+      const sessions = log.filter(l => l.course_id === c.id).map(({ course_id, ...rest }) => rest);
+      const p = progress.get(studentId, c.id);
+      return {
+        course_id: c.id, title: c.title,
+        live: { joined: sessions.filter(x => x.attended).length, held: sessions.length, sessions },
+        lessons: p ? { percentage: p.percentage, lessons_done: p.lessons_done, lessons_total: p.lessons_total, units_done: p.units_done, units_total: p.units_total, current: p.current, last_progress_at: p.last_progress_at, path: p.path } : null,
+      };
+    });
+    res.json({ success: true, data: { days, streak, active_days: days.filter(d => d.active).length, subjects } });
   } catch (error) {
-    console.error('Follow-up detail error:', error);
-    res.status(500).json({ success: false, error: 'Failed to load the student: ' + error.message });
+    console.error('Follow-up activity error:', error);
+    res.status(500).json({ success: false, error: 'Failed to load the student activity: ' + error.message });
   }
 });
 

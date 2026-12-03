@@ -8,13 +8,6 @@ const toMs = (v) => { if (v == null || v === '') return null; if (typeof v === '
 const iso = (ms) => (ms == null ? null : new Date(ms).toISOString());
 const OUTREACH = new Set(['message', 'done', 'praise']);
 
-function engagementOf(activeDays, cfg) {
-  if (!activeDays) return 'none';
-  if (activeDays >= cfg.engagement.high) return 'high';
-  if (activeDays >= cfg.engagement.medium) return 'medium';
-  return 'low';
-}
-
 /**
  * student: { id, name, avatar_url, phone, created_at, has_telegram }
  * subjects: [{ course_id, title, m }]   onboarding: row|null   logs: newest first   activeDays: number
@@ -64,72 +57,54 @@ function buildEntry({ student, subjects, onboarding, logs, activeDays }, now = D
     subjects: ev.subjects.map((s, i) => ({ ...s, m: subjects[i].m })),
     cases: ev.cases, main: ev.main, extra: ev.extra, doing_well: ev.doing_well,
     followed, needs,
-    active_days: activeDays || 0, engagement: engagementOf(activeDays, cfg),
+    active_days: activeDays || 0,
     contact: { count: outreach.length, last_at: lastOut ? iso(lastOutMs) : null, last_reason: lastReason },
     next_action: nextAction,
     urgency: ev.is_new ? (ev.new_case ? 50 : 0) : urgency(ev),
   };
 }
 
-const TABS = {
-  needs: e => e.needs,
-  new: e => e.is_new,
-  doing_well: e => !e.is_new && e.doing_well,
-  followed: e => e.followed,
-  unreachable: e => e.unreachable,
-  all: () => true,
-};
+/** 'active' (used the app in the last idleDays days) | 'idle' (longer ago) | 'never' (no activity on record). */
+function activityOf(e, now = Date.now(), cfg = cfgDefault) {
+  if (!e.last_active) return 'never';
+  return now - toMs(e.last_active) < cfg.idleDays * DAY ? 'active' : 'idle';
+}
 
-/** Does the entry satisfy the filters? With a subject picked only that subject is checked; otherwise any subject may match. */
+/** Does the entry satisfy the filters? A case (from the case cards) only lists students who need follow-up for it. */
 function matchesFilters(e, f) {
-  if (f.case) {
-    if (f.case === '0' ? !e.new_case : !e.cases.some(c => c.code === f.case)) return false;
-  }
+  if (f.case && !(e.needs && e.cases.some(c => c.code === f.case))) return false;
+  if (f.subject && !e.subjects.some(s => s.course_id === f.subject)) return false;
+  if (f.activity && activityOf(e) !== f.activity) return false;
   if (f.q && !String(e.name).toLowerCase().includes(String(f.q).toLowerCase())) return false;
-  if (f.engagement && e.engagement !== f.engagement) return false;
-  const subs = f.subject ? e.subjects.filter(s => s.course_id === f.subject) : e.subjects;
-  if (f.subject && !subs.length) return false;
-  const any = (fn) => subs.some(fn);
-  if (f.attendance && !any(s => s.attendance === f.attendance)) return false;
-  if (f.after) {
-    const want = f.after === 'studied' ? true : f.after === 'not_studied' ? false : null;
-    if (!any(s => s.studied_after === want)) return false;
-  }
-  if (f.progress && !any(s => s.progress === f.progress)) return false;
   return true;
 }
 
+// Each comparator gives the order a teacher wants first (dir=desc, the default); dir=asc reverses it.
+const byName = (a, b) => a.name.localeCompare(b.name);
 const SORTS = {
-  urgent: (a, b) => b.urgency - a.urgency || a.name.localeCompare(b.name),
-  name: (a, b) => a.name.localeCompare(b.name),
-  recent: (a, b) => String(b.contact.last_at || '').localeCompare(String(a.contact.last_at || '')) || a.name.localeCompare(b.name),
-  newest: (a, b) => String(b.joined_at || '').localeCompare(String(a.joined_at || '')),
+  urgent: (a, b) => b.urgency - a.urgency,                                                          // most urgent first
+  name: byName,                                                                                      // A to Z
+  registered: (a, b) => String(b.registered_at || '').localeCompare(String(a.registered_at || '')),  // newest first
+  last_active: (a, b) => String(b.last_active || '').localeCompare(String(a.last_active || '')),      // most recent first, never last
 };
 
-/** Counts for the case cards and tabs, over the scope the filters leave (course + search), ignoring tab and case. */
+/** Case-card counts (students who need follow-up, per case; one student can be in several) and activity counts. */
 function summarize(entries) {
-  const tabs = {};
-  Object.entries(TABS).forEach(([k, fn]) => { tabs[k] = entries.filter(fn).length; });
   const cases = { '4': 0, '1': 0, '2': 0, '3': 0 };
   entries.filter(e => e.needs).forEach(e => { new Set(e.cases.map(c => c.code)).forEach(c => { cases[c] += 1; }); });
-  const nw = entries.filter(e => e.is_new);
-  return {
-    tabs, cases,
-    new_summary: {
-      not_getting_started: nw.filter(e => e.new_case).length,
-      behind: nw.filter(e => !e.new_case && e.steps.some(s => s.state === 'late')).length,
-      on_track: nw.filter(e => !e.new_case && !e.steps.some(s => s.state === 'late')).length,
-    },
-  };
+  const activity = { all: entries.length, active: 0, idle: 0, never: 0 };
+  entries.forEach(e => { activity[activityOf(e)] += 1; });
+  return { cases, activity };
 }
 
-function page(entries, { tab = 'needs', filters = {}, sort = 'urgent', pageNo = 1, size = cfgDefault.pageSize }) {
-  const tabFn = TABS[tab] || TABS.needs;
-  const list = entries.filter(tabFn).filter(e => matchesFilters(e, filters)).sort(SORTS[sort] || SORTS.urgent);
+function page(entries, { filters = {}, sort = 'urgent', dir = 'desc', pageNo = 1, size = cfgDefault.pageSize } = {}) {
+  const cmp = SORTS[sort] || SORTS.urgent;
+  const sign = dir === 'asc' ? -1 : 1;
+  const list = entries.filter(e => matchesFilters(e, filters)).sort((a, b) => sign * cmp(a, b) || byName(a, b));
   const total = list.length;
   const pages = Math.max(1, Math.ceil(total / size));
   const p = Math.min(Math.max(1, pageNo), pages);
   return { rows: list.slice((p - 1) * size, p * size), total, page: p, pages, size };
 }
 
-module.exports = { buildEntry, matchesFilters, summarize, page, engagementOf, TABS, SORTS };
+module.exports = { buildEntry, activityOf, matchesFilters, summarize, page, SORTS };

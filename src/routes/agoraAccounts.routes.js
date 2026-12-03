@@ -3,6 +3,7 @@ const router = express.Router();
 const { v4: uuidv4 } = require('uuid');
 const supabase = require('../config/supabase');
 const { authenticateToken, isAdmin, isSuperAdmin } = require('../middleware/auth');
+const { requireStaffFeature } = require('../utils/permissions');
 const { listAccounts, encrypt, importedEnvId, envAccount } = require('../utils/agoraAccounts');
 const { getUsage, getAdjustment } = require('../utils/agoraUsage');
 
@@ -42,8 +43,8 @@ const shape = async (accounts) => {
   }));
 };
 
-/** GET /api/admin/agora-accounts — admins can see usage per account. */
-router.get('/', authenticateToken, isAdmin, async (req, res) => {
+/** GET /api/admin/agora-accounts — usage per account, for whoever has the Agora Usage page ('agora_usage'). No secrets. */
+router.get('/', authenticateToken, requireStaffFeature('agora_usage'), async (req, res) => {
   try {
     res.json({ success: true, data: { accounts: await shape(await listAccounts()) } });
   } catch (e) {

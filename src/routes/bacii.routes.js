@@ -481,6 +481,9 @@ router.get('/test/summary', authenticateToken, isStudent, async (req, res) => {
       const { data: unitDone } = unitIds.length
         ? await supabase.from('unit_completions').select('unit_id, completed_at').eq('student_id', studentId).in('unit_id', unitIds)
         : { data: [] };
+      const courseIds = [...new Set(weakRows.map((r) => r.course_id).filter(Boolean))];
+      const { data: courseRows } = courseIds.length ? await supabase.from('courses').select('id, title').in('id', courseIds) : { data: [] };
+      const courseTitle = new Map((courseRows || []).map((c) => [c.id, c.title]));
       const doneAt = new Map((unitDone || []).map((u) => [u.unit_id, u.completed_at]));
       const lessonDoneAt = new Map((lessonDone || []).map((l) => [l.lesson_id, l.completed_at]));
 
@@ -495,6 +498,7 @@ router.get('/test/summary', authenticateToken, isStudent, async (req, res) => {
         const allUnitsAfter = mine.length > 0 && doneUnits.length === mine.length && lastUnit > testedAt;
         return {
           ...r,
+          course_title: courseTitle.get(r.course_id) || null,
           units_total: mine.length,
           units_done: doneUnits.length,
           stage: completedAfter || allUnitsAfter ? 'retest' : 'learn',

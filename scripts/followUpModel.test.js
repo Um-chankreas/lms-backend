@@ -14,23 +14,20 @@ const all = [a, b, c, d];
 ok('students with no phone and no Telegram go to their own block', () => {
   const u = mk('Ung', [sub('Math', 8, 0)], { phone: null });
   assert.equal(u.unreachable, true); assert.equal(u.needs, false);
-  const s = summarize([...all, u]);
-  assert.equal(s.tabs.unreachable, 1); assert.equal(s.tabs.needs, 3); assert.equal(s.cases['4'], 1);
-  assert.deepEqual(page([...all, u], { tab: 'unreachable' }).rows.map(r => r.name), ['Ung']);
+  assert.equal(summarize([...all, u]).cases['4'], 1);   // not counted in the case cards
+  assert.deepEqual(page([...all, u], { filters: { case: '4' } }).rows.map(r => r.name), ['Bo']);
   assert.equal(a.unreachable, false);
 });
 
-ok('tabs and case counts', () => {
-  const s = summarize(all);
-  assert.deepEqual(s.cases, { '4': 1, '1': 1, '2': 1, '3': 0 });
-  assert.equal(s.tabs.needs, 3); assert.equal(s.tabs.doing_well, 1); assert.equal(s.tabs.all, 4);
+ok('case counts', () => {
+  assert.deepEqual(summarize(all).cases, { '4': 1, '1': 1, '2': 1, '3': 0 });
 });
 
-ok('most urgent first, case card filter, subject-scoped filter', () => {
-  assert.deepEqual(page(all, { tab: 'needs' }).rows.map(r => r.name), ['Bo', 'Ann', 'Di']);
-  assert.deepEqual(page(all, { tab: 'needs', filters: { case: '1' } }).rows.map(r => r.name), ['Ann']);
-  assert.deepEqual(page(all, { tab: 'all', filters: { attendance: 'never' } }).rows.map(r => r.name), ['Bo', 'Ann']);
-  assert.deepEqual(page(all, { tab: 'all', filters: { subject: 'Khmer', attendance: 'never' } }).rows.map(r => r.name), []);
+ok('every student, most urgent first; case card, subject and search filters', () => {
+  assert.deepEqual(page(all).rows.map(r => r.name), ['Bo', 'Ann', 'Di', 'Cy']);
+  assert.deepEqual(page(all, { filters: { case: '1' } }).rows.map(r => r.name), ['Ann']);
+  assert.deepEqual(page(all, { filters: { subject: 'Khmer' } }).rows.map(r => r.name), ['Bo', 'Ann', 'Cy']);
+  assert.deepEqual(page(all, { filters: { q: 'an' } }).rows.map(r => r.name), ['Ann']);
 });
 
 ok('saving a follow-up moves them to Followed up; a worse case brings them back', () => {
@@ -51,10 +48,20 @@ ok('pagination', () => {
   assert.equal(page(many, { pageNo: 9 }).page, 4);   // past the end clamps to the last page
 });
 
-ok('new student: next action and tab', () => {
+ok('new student: next action', () => {
   const e = buildEntry({ student: { id: 'x', name: 'X', created_at: new Date(NOW - 3 * D).toISOString() }, subjects: [sub('Math', 2, 0)], onboarding: { joined_at: new Date(NOW - 3 * D).toISOString(), live_held_since_join: 0, active_days_count: 1 }, logs: [], activeDays: 1 }, NOW);
-  assert.equal(e.is_new, true); assert.equal(e.needs, false); assert.equal(e.next_action, 'check_in'); assert.equal(summarize([e]).tabs.new, 1);
+  assert.equal(e.is_new, true); assert.equal(e.needs, false); assert.equal(e.next_action, 'check_in');
   const ok1 = buildEntry({ student: { id: 'y', name: 'Y', created_at: new Date(NOW - 1 * D).toISOString() }, subjects: [], onboarding: { joined_at: new Date(NOW - 1 * D).toISOString(), tour_done_at: 'x' }, logs: [], activeDays: 1 }, NOW);
   assert.equal(ok1.next_action, 'send_welcome');
+});
+ok('activity filter, counts and sorting', () => {
+  const at = (name, daysAgo, reg) => ({ ...mk(name, [sub('Math', 8, 8)]), last_active: daysAgo == null ? null : new Date(Date.now() - daysAgo * D).toISOString(), registered_at: reg });
+  const xs = [at('Al', 1, '2026-10-01'), at('Be', 20, '2026-11-01'), at('Ce', null, '2026-09-01')];
+  assert.deepEqual(summarize(xs).activity, { all: 3, active: 1, idle: 1, never: 1 });
+  assert.deepEqual(page(xs, { filters: { activity: 'idle' } }).rows.map(r => r.name), ['Be']);
+  assert.deepEqual(page(xs, { sort: 'last_active' }).rows.map(r => r.name), ['Al', 'Be', 'Ce']);
+  assert.deepEqual(page(xs, { sort: 'last_active', dir: 'asc' }).rows.map(r => r.name), ['Ce', 'Be', 'Al']);
+  assert.deepEqual(page(xs, { sort: 'registered' }).rows.map(r => r.name), ['Be', 'Al', 'Ce']);
+  assert.deepEqual(page(xs, { sort: 'name', dir: 'asc' }).rows.map(r => r.name), ['Ce', 'Be', 'Al']);
 });
 console.log(`followUpModel: ${n} groups passed`);

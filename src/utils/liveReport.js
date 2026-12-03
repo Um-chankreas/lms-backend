@@ -97,7 +97,8 @@ const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
  *    schedule, or on days with no class, are ignored. No schedule: every
  *    class of 5+ minutes counts, still merged per day.
  */
-function buildLiveReport({ courses, enrollments, students, classes, participants, schedules = [], now = Date.now(), goalHours = GOAL_HOURS }) {
+// withLog: also return each student's session_log (every class they could join: day, attended, minutes) — for one student's detail.
+function buildLiveReport({ courses, enrollments, students, classes, participants, schedules = [], now = Date.now(), goalHours = GOAL_HOURS, withLog = false }) {
   const studentById = new Map(students.map(s => [s.id, s]));
   const courseById = new Map(courses.map(c => [c.id, c]));
 
@@ -195,6 +196,7 @@ function buildLiveReport({ courses, enrollments, students, classes, participants
       pc.held += cls.minutes;
       a.eligibleMinutes += cls.minutes;
       const mins = presenceMinutes(intervals.get(`${cls.id}|${studentId}`) || []);
+      if (withLog) (a.log || (a.log = [])).push({ course_id: cls.course_id, day: dayKeyPP(cls.start), start: toIso(cls.start), class_minutes: Math.round(cls.minutes), minutes: Math.round(mins), attended: mins >= threshold });
       a.minutes += mins;
       a.byCourse[cls.course_id] = (a.byCourse[cls.course_id] || 0) + mins;
       pc.minutes += mins;
@@ -239,6 +241,7 @@ function buildLiveReport({ courses, enrollments, students, classes, participants
       attended_sessions: Object.fromEntries(Object.entries(a.perCourse).map(([k, v]) => [k, v.sessions])),   // [startMs, endMs] of each class they attended
       share_of_live_time: a.eligibleMinutes ? Math.round((a.minutes / a.eligibleMinutes) * 100) : 0,
       last_attended: a.last == null ? null : toIso(a.last),
+      ...(withLog ? { session_log: a.log || [] } : {}),
     });
   });
   rows.sort((x, y) => y.minutes - x.minutes);

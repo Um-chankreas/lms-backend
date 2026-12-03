@@ -2,9 +2,10 @@ const express = require('express');
 const { v4: uuidv4 } = require('uuid');
 const supabase = require('../config/supabase');
 const { authenticateToken, hasRole } = require('../middleware/auth');
+const { requireStaffFeature } = require('../utils/permissions');
 
 const router = express.Router();
-const adminOnly = hasRole('admin', 'super_admin');
+const adminOnly = requireStaffFeature('stories');   // editing stories: 'stories' switch on the Permissions page (reading stays open)
 
 /**
  * Khmer stories library (sql/058_khmer_stories.sql): famous stories with

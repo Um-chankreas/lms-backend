@@ -4,6 +4,7 @@ const { rateLimit } = require('express-rate-limit');
 const router = express.Router();
 const supabase = require('../config/supabase');
 const { authenticateToken, optionalAuth, hasRole } = require('../middleware/auth');
+const { requireStaffFeature } = require('../utils/permissions');
 const { normalizePhone, isValidPhone } = require('../utils/phone');
 const { createNotifications } = require('../utils/notifications');
 const tg = require('../utils/telegram');
@@ -310,7 +311,7 @@ router.get('/my/:code/materials', publicReadLimiter, async (req, res) => {   // 
 
 // ── Staff ───────────────────────────────────────────────────────────────────
 
-router.use(authenticateToken, hasRole('teacher', 'admin', 'super_admin'));
+router.use(authenticateToken, hasRole('teacher', 'admin', 'super_admin'), requireStaffFeature('events'));   // 'events' switch on the Permissions page
 
 /** The event when the viewer may manage it (owner, or an admin); else sends the error and returns null. */
 async function ownedEvent(req, res) {

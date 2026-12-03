@@ -18,9 +18,10 @@ module.exports = {
     backDaysNeeded: 3,
     notStarted: { lessonByDay: 3, activeDaysByDay3: 1, missedLiveClasses: 2 },
   },
-  engagement: { high: 8, medium: 3 },   // active days in the last 14: >= high, >= medium, >= 1 = low, 0 = none
   welcomeCheckInDays: 2,          // a not-getting-started new student needs a fresh check-in after this many days
   praiseEveryDays: 14,
   followedUpReturnDays: 7,        // a followed-up student returns to Needs follow-up after this
+  lastActiveDays: 180,            // how far back "Last active" looks; older than this shows as "6+ months"
+  idleDays: 7,                    // no activity for this many days = Inactive
   pageSize: 15,
 };
