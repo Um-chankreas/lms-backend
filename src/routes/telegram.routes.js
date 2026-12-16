@@ -7,7 +7,7 @@ const { awardXp } = require('../utils/xp');
 const tg = require('../utils/telegram');
 const bcrypt = require('bcryptjs');
 const { v4: uuidv4 } = require('uuid');
-const { rateLimit } = require('express-rate-limit');
+const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
 const { generateToken } = require('../utils/jwt');
 const { makeBot, supabaseStore } = require('../utils/telegramFollowUpBot');
 const { createNotification } = require('../utils/notifications');
@@ -116,7 +116,11 @@ const loginStartLimiter = rateLimit({
 });
 const loginPollLimiter = rateLimit({
   windowMs: 60 * 1000, limit: 60, standardHeaders: 'draft-8', legacyHeaders: false,
-  keyGenerator: (req) => sha256(String(req.body?.token || req.ip)).slice(0, 24),
+  // Limit per login token when there is one, otherwise per IP (ipKeyGenerator
+  // groups IPv6 addresses by subnet so they cannot sidestep the limit).
+  keyGenerator: (req) => (req.body?.token
+    ? sha256(String(req.body.token)).slice(0, 24)
+    : `ip:${ipKeyGenerator(req.ip)}`),
   message: { success: false, error: 'Slow down.' }
 });
 
