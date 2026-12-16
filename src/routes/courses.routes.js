@@ -2,6 +2,8 @@
 const express = require('express');
 const { summarize: summarizeTeaching } = require('../utils/teachingProgress');
 const router = express.Router();
+
+const isStaff = (user) => ['teacher', 'admin', 'super_admin'].includes(user?.role);
 const supabase = require('../config/supabase');
 const { authenticateToken, optionalAuth, isStudent, hasRole } = require('../middleware/auth');
 const { hasCourseAccess, ensureEnrolled, isSubscriptionActive } = require('../utils/access');
@@ -117,7 +119,9 @@ router.get('/', optionalAuth, async (req, res) => {
       ...course,
       student_count: course_enrollments?.[0]?.count || 0,
       lessons_count: lessons?.[0]?.count || 0,
-      students: (students || []).map(s => s.users).filter(Boolean)
+      // Names and photos of students are for staff only. This route is open to
+      // visitors who never signed in, so everyone else gets just the count.
+      students: isStaff(req.user) ? (students || []).map(s => s.users).filter(Boolean) : []
     }));
 
     res.json({
@@ -364,12 +368,15 @@ router.get('/:id', optionalAuth, async (req, res) => {
       .select('id', { count: 'exact', head: true })
       .eq('course_id', id);
 
-    const { data: studentPreviewRows } = await supabase
-      .from('course_enrollments')
-      .select('enrolled_at, users:student_id (id, name, avatar_url)')
-      .eq('course_id', id)
-      .order('enrolled_at', { ascending: true })
-      .limit(2);
+    // Staff only: this route is open to visitors who never signed in.
+    const { data: studentPreviewRows } = isStaff(req.user)
+      ? await supabase
+        .from('course_enrollments')
+        .select('enrolled_at, users:student_id (id, name, avatar_url)')
+        .eq('course_id', id)
+        .order('enrolled_at', { ascending: true })
+        .limit(2)
+      : { data: [] };
     const studentPreview = (studentPreviewRows || []).map(r => r.users).filter(Boolean);
 
     let completedLessonIds = new Set();
@@ -459,7 +466,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
       data: {
         course: {
           ...course,
-          teacher: teacher,
+          teacher: teacher && !isStaff(req.user) ? { ...teacher, email: undefined } : teacher,
           has_access: courseAccess,
           student_count: studentCount || 0,
           students: studentPreview,

@@ -84,6 +84,7 @@ app.use('/api/stories', require('./routes/stories.routes'));
 app.use('/api/essays', require('./routes/essays.routes'));
 app.use('/api/skip-tests', require('./routes/skipTests.routes'));
 app.use('/api/practice', require('./routes/practice.routes'));
+app.use('/api/saved', require('./routes/saved.routes'));
 app.use('/api/telegram', require('./routes/telegram.routes'));
 
 // The "Join class" button in a Telegram reminder. Telegram buttons only open http(s)
