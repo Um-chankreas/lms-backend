@@ -222,6 +222,8 @@ function initLiveClassRealtime(httpServer) {
     }
   });
 
+  require('./battleSocket').initBattle(io);
+
   io.on('connection', (socket) => {
     socket.data.liveClassIds = new Set();
 

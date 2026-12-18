@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "test": "node scripts/mastery.test.js && node scripts/savedAndStreak.test.js && node scripts/progression-tests/progression.test.js && node scripts/skip-tests/skipTests.test.js && node scripts/notification-tests/rules.test.js && node scripts/notification-tests/jobs.test.js && node scripts/notification-tests/reminder.test.js && node scripts/live-report/liveReport.test.js && node scripts/telegramImport.test.js && node scripts/teachingProgress.test.js && node scripts/followUpRules.test.js && node scripts/followUpMetrics.test.js && node scripts/followUpModel.test.js && node scripts/followUpMessages.test.js && node scripts/followUpSend.test.js && node scripts/telegramFollowUpBot.test.js"
+    "test": "node scripts/battle.test.js && node scripts/mastery.test.js && node scripts/savedAndStreak.test.js && node scripts/progression-tests/progression.test.js && node scripts/skip-tests/skipTests.test.js && node scripts/notification-tests/rules.test.js && node scripts/notification-tests/jobs.test.js && node scripts/notification-tests/reminder.test.js && node scripts/live-report/liveReport.test.js && node scripts/telegramImport.test.js && node scripts/teachingProgress.test.js && node scripts/followUpRules.test.js && node scripts/followUpMetrics.test.js && node scripts/followUpModel.test.js && node scripts/followUpMessages.test.js && node scripts/followUpSend.test.js && node scripts/telegramFollowUpBot.test.js"
   },
   "keywords": [],
   "author": "",
